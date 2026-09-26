@@ -5,6 +5,7 @@
 #include <string_view>
 #include <vector>
 #include <array>
+#include <bitset>
 #include <list>
 #include <deque>
 #include <set>

@@ -1,4 +1,21 @@
 namespace bytedata_tuple_helper {
+    inline std::optional<std::tuple<std::string_view, size_t>> parseCBORFieldName(std::string_view const &data, size_t start) {
+        if (start >= data.size() || (static_cast<uint8_t>(data[start]) & 0xe0) != 0x60) {
+            return std::nullopt;
+        }
+        auto length = parseCBORUnsignedInt<size_t>(data, start);
+        if (!length) {
+            return std::nullopt;
+        }
+        auto headerSize = std::get<1>(*length);
+        auto nameSize = std::get<0>(*length);
+        if (headerSize > data.size()-start || nameSize > data.size()-start-headerSize) {
+            return std::nullopt;
+        }
+        return std::tuple<std::string_view, size_t> {
+            data.substr(start+headerSize, nameSize), headerSize+nameSize
+        };
+    }
     template <class TupleType, int Idx, class FirstRemainingA, class... OtherRemainingAs>
     std::size_t runTupleUnsafeCBORSerializerPiece(TupleType const &data, char *output) {
         auto s = RunCBORSerializer<FirstRemainingA>::apply(std::get<Idx>(data), output);
@@ -85,59 +102,54 @@ namespace bytedata_tuple_helper {
         }
     }
 
-    template <class... As>
-    using CBORFieldParsingFunc = int32_t (*)(std::tuple<As...> &output, std::string_view const &data, size_t start, size_t &accumLen);
-    template <class... As>
-    using CBORFieldParsingFuncMap = std::unordered_map<std::string, std::tuple<bool, CBORFieldParsingFunc<As...>>>;
-    
-    template <int Idx, int N, class ParserType, class MapType, class TupleType, class FirstRemainingA, class... OtherRemainingAs>
-    void buildCBORParsingMapPiece(std::array<std::string, N> const &nameList, MapType &output) {
-        ParserType f = &(oneCBORFieldParsingFunc<TupleType, Idx, FirstRemainingA>);
-        output.insert(std::make_pair(
-            nameList[Idx]
-            , std::tuple<bool, ParserType> {
-                false, f
+    template <class TupleType, bool InPlace>
+    struct CBORFieldLookup;
+
+    template <class... As, bool InPlace>
+    struct CBORFieldLookup<std::tuple<As...>, InPlace> {
+        using TupleType = std::tuple<As...>;
+        static constexpr std::size_t FieldCount = sizeof...(As);
+        using Parser = int32_t (*)(TupleType &, std::string_view const &, size_t, size_t &);
+        std::array<std::string_view, FieldCount> names;
+        std::array<Parser, FieldCount> parsers;
+        std::unordered_map<std::string_view, std::size_t> indices;
+
+        template <std::size_t... Is>
+        static std::array<Parser, FieldCount> makeParsers(std::index_sequence<Is...>) {
+            if constexpr (InPlace) {
+                return {&oneCBORFieldInPlaceParsingFunc<TupleType, Is, As>...};
+            } else {
+                return {&oneCBORFieldParsingFunc<TupleType, Is, As>...};
             }
-        ));
-        if constexpr (sizeof...(OtherRemainingAs) > 0) {
-            buildCBORParsingMapPiece<Idx+1, N, ParserType, MapType, TupleType, OtherRemainingAs...>(nameList, output);
         }
-    }
 
-    template <class... As>
-    CBORFieldParsingFuncMap<As...> buildCBORParsingMap(std::array<std::string, sizeof...(As)> const &nameList) 
-    {
-        CBORFieldParsingFuncMap<As...> parsingMap;
-        buildCBORParsingMapPiece<0, sizeof...(As), CBORFieldParsingFunc<As...>, CBORFieldParsingFuncMap<As...>, std::tuple<As...>, As...>(nameList, parsingMap);
-        return parsingMap;
-    }
-
-    template <class... As>
-    using CBORFieldInPlaceParsingFunc = int32_t (*)(std::tuple<As...> &output, std::string_view const &data, size_t start, size_t &accumLen);
-    template <class... As>
-    using CBORFieldInPlaceParsingFuncMap = std::unordered_map<std::string, std::tuple<bool, CBORFieldParsingFunc<As...>>>;
-    
-    template <int Idx, int N, class ParserType, class MapType, class TupleType, class FirstRemainingA, class... OtherRemainingAs>
-    void buildCBORInPlaceParsingMapPiece(std::array<std::string, N> const &nameList, MapType &output) {
-        ParserType f = &(oneCBORFieldInPlaceParsingFunc<TupleType, Idx, FirstRemainingA>);
-        output.insert(std::make_pair(
-            nameList[Idx]
-            , std::tuple<bool, ParserType> {
-                false, f
+        // The characters referenced by fieldNames must outlive this lookup.
+        explicit CBORFieldLookup(std::array<std::string_view, FieldCount> fieldNames)
+            : names(fieldNames), parsers(makeParsers(std::index_sequence_for<As...> {})) {
+            if constexpr (FieldCount >= 16) {
+                indices.reserve(FieldCount);
+                for (std::size_t i=0; i<FieldCount; ++i) {
+                    indices.emplace(names[i], i);
+                }
             }
-        ));
-        if constexpr (sizeof...(OtherRemainingAs) > 0) {
-            buildCBORInPlaceParsingMapPiece<Idx+1, N, ParserType, MapType, TupleType, OtherRemainingAs...>(nameList, output);
         }
-    }
 
-    template <class... As>
-    CBORFieldInPlaceParsingFuncMap<As...> buildCBORInPlaceParsingMap(std::array<std::string, sizeof...(As)> const &nameList) 
-    {
-        CBORFieldInPlaceParsingFuncMap<As...> parsingMap;
-        buildCBORInPlaceParsingMapPiece<0, sizeof...(As), CBORFieldInPlaceParsingFunc<As...>, CBORFieldInPlaceParsingFuncMap<As...>, std::tuple<As...>, As...>(nameList, parsingMap);
-        return parsingMap;
-    }
+        std::optional<std::size_t> find(std::string_view name) const {
+            if constexpr (FieldCount < 16) {
+                for (std::size_t i=0; i<FieldCount; ++i) {
+                    if (names[i] == name) {
+                        return i;
+                    }
+                }
+            } else {
+                auto iter = indices.find(name);
+                if (iter != indices.end()) {
+                    return iter->second;
+                }
+            }
+            return std::nullopt;
+        }
+    };
 }
 
 template <>
@@ -429,8 +441,16 @@ template <class... As, size_t N>
 struct RunCBORDeserializerWithNameList<std::tuple<As...>, N> {
     static std::optional<std::tuple<std::tuple<As...>,size_t>> apply(std::string_view const &data, size_t start, std::array<std::string, N> const &nameList) {
         static_assert(N == sizeof...(As), "name list size must match tuple size");
-
-        auto parsingMap = bytedata_tuple_helper::buildCBORParsingMap<As...>(nameList);
+        std::array<std::string_view, N> names;
+        for (std::size_t i=0; i<N; ++i) {
+            names[i] = nameList[i];
+        }
+        return apply(data, start, bytedata_tuple_helper::CBORFieldLookup<std::tuple<As...>, false> {names});
+    }
+    static std::optional<std::tuple<std::tuple<As...>,size_t>> apply(
+        std::string_view const &data, size_t start
+        , bytedata_tuple_helper::CBORFieldLookup<std::tuple<As...>, false> const &lookup
+    ) {
 
         if (data.length() < start+1) {
             return std::nullopt;
@@ -448,25 +468,26 @@ struct RunCBORDeserializerWithNameList<std::tuple<As...>, N> {
 
         size_t accumLen = std::get<1>(*n);
         std::tuple<As...> ret;
+        std::bitset<N> seen;
         for (size_t ii=0; ii<std::get<0>(*n); ++ii) {
-            auto nm = RunCBORDeserializer<std::string>::apply(data, start+accumLen);
+            auto nm = bytedata_tuple_helper::parseCBORFieldName(data, start+accumLen);
             if (!nm) {
                 return std::nullopt;
             }
             accumLen += std::get<1>(*nm);
-            auto parserIter = parsingMap.find(std::get<0>(*nm));
-            if (parserIter == parsingMap.end()) {
+            auto index = lookup.find(std::get<0>(*nm));
+            if (!index) {
                 return std::nullopt;
             }
-            if (std::get<0>(parserIter->second)) {
+            if (seen.test(*index)) {
                 return std::nullopt;
             }
-            if (!(std::get<1>(parserIter->second))(
+            if (!lookup.parsers[*index](
                 ret, data, start+accumLen, accumLen
             )) {
                 return std::nullopt;
             }
-            std::get<0>(parserIter->second) = true;
+            seen.set(*index);
         }
         return std::optional<std::tuple<std::tuple<As...>,size_t>> {
             std::tuple<std::tuple<As...>,size_t> {
@@ -476,8 +497,16 @@ struct RunCBORDeserializerWithNameList<std::tuple<As...>, N> {
     }
     static std::optional<size_t> applyInPlace(std::tuple<As...> &output, std::string_view const &data, size_t start, std::array<std::string, N> const &nameList) {
         static_assert(N == sizeof...(As), "name list size must match tuple size");
-
-        auto parsingMap = bytedata_tuple_helper::buildCBORInPlaceParsingMap<As...>(nameList);
+        std::array<std::string_view, N> names;
+        for (std::size_t i=0; i<N; ++i) {
+            names[i] = nameList[i];
+        }
+        return applyInPlace(output, data, start, bytedata_tuple_helper::CBORFieldLookup<std::tuple<As...>, true> {names});
+    }
+    static std::optional<size_t> applyInPlace(
+        std::tuple<As...> &output, std::string_view const &data, size_t start
+        , bytedata_tuple_helper::CBORFieldLookup<std::tuple<As...>, true> const &lookup
+    ) {
 
         if (data.length() < start+1) {
             return std::nullopt;
@@ -493,26 +522,27 @@ struct RunCBORDeserializerWithNameList<std::tuple<As...>, N> {
             return std::nullopt;
         }
 
-        size_t accumLen = std::get<1>(*n);        
+        size_t accumLen = std::get<1>(*n);
+        std::bitset<N> seen;
         for (size_t ii=0; ii<std::get<0>(*n); ++ii) {
-            auto nm = RunCBORDeserializer<std::string>::apply(data, start+accumLen);
+            auto nm = bytedata_tuple_helper::parseCBORFieldName(data, start+accumLen);
             if (!nm) {
                 return std::nullopt;
             }
             accumLen += std::get<1>(*nm);
-            auto parserIter = parsingMap.find(std::get<0>(*nm));
-            if (parserIter == parsingMap.end()) {
+            auto index = lookup.find(std::get<0>(*nm));
+            if (!index) {
                 return std::nullopt;
             }
-            if (std::get<0>(parserIter->second)) {
+            if (seen.test(*index)) {
                 return std::nullopt;
             }
-            if (!(std::get<1>(parserIter->second))(
+            if (!lookup.parsers[*index](
                 output, data, start+accumLen, accumLen
             )) {
                 return std::nullopt;
             }
-            std::get<0>(parserIter->second) = true;
+            seen.set(*index);
         }
         return accumLen;
     }

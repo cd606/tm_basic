@@ -271,12 +271,13 @@ namespace dev { namespace cd606 { namespace tm { namespace basic { namespace byt
         template <> \
         struct RunCBORDeserializer<name, void> { \
             static std::optional<std::tuple<name, size_t>> apply(std::string_view const &s, size_t start) { \
-                auto t = RunCBORDeserializerWithNameList<std::tuple< \
+                using TupleType = std::tuple< \
                     BOOST_PP_SEQ_FOR_EACH(TM_BASIC_CBOR_CAPABLE_STRUCT_EXTRACT_TYPE,_,content) \
-                    >, BOOST_PP_SEQ_SIZE(content) \
-                >::apply(s, start, { \
+                >; \
+                static bytedata_tuple_helper::CBORFieldLookup<TupleType, false> const lookup { std::array<std::string_view, BOOST_PP_SEQ_SIZE(content)> { \
                     BOOST_PP_SEQ_FOR_EACH(TM_BASIC_CBOR_CAPABLE_STRUCT_GET_FIELD_NAMES,_,content) \
-                }); \
+                } }; \
+                auto t = RunCBORDeserializerWithNameList<TupleType, BOOST_PP_SEQ_SIZE(content)>::apply(s, start, lookup); \
                 if (!t) {\
                     return std::nullopt; \
                 } \
@@ -292,12 +293,13 @@ namespace dev { namespace cd606 { namespace tm { namespace basic { namespace byt
                 > y { \
                     BOOST_PP_SEQ_FOR_EACH(TM_BASIC_CBOR_CAPABLE_STRUCT_GET_FIELD_PTRS,_,content) \
                 }; \
-                return RunCBORDeserializerWithNameList<std::tuple< \
+                using TupleType = std::tuple< \
                     BOOST_PP_SEQ_FOR_EACH(TM_BASIC_CBOR_CAPABLE_STRUCT_EXTRACT_TYPE_WITH_PTR,_,content) \
-                    >, BOOST_PP_SEQ_SIZE(content) \
-                >::applyInPlace(y, s, start, { \
+                >; \
+                static bytedata_tuple_helper::CBORFieldLookup<TupleType, true> const lookup { std::array<std::string_view, BOOST_PP_SEQ_SIZE(content)> { \
                     BOOST_PP_SEQ_FOR_EACH(TM_BASIC_CBOR_CAPABLE_STRUCT_GET_FIELD_NAMES,_,content) \
-                }); \
+                } }; \
+                return RunCBORDeserializerWithNameList<TupleType, BOOST_PP_SEQ_SIZE(content)>::applyInPlace(y, s, start, lookup); \
             } \
         }; \
         template <> \
@@ -619,12 +621,13 @@ namespace dev { namespace cd606 { namespace tm { namespace basic { namespace byt
         template <TM_BASIC_CBOR_CAPABLE_TEMPLATE_STRUCT_TEMPLATE_DEF_LIST(templateParams)> \
         struct RunCBORDeserializer<name<TM_BASIC_CBOR_CAPABLE_TEMPLATE_STRUCT_TEMPLATE_USE_LIST(templateParams)>, void> { \
             static std::optional<std::tuple<name<TM_BASIC_CBOR_CAPABLE_TEMPLATE_STRUCT_TEMPLATE_USE_LIST(templateParams)>, size_t>> apply(std::string_view const &s, size_t start) { \
-                auto t = RunCBORDeserializerWithNameList<std::tuple< \
+                using TupleType = std::tuple< \
                     BOOST_PP_SEQ_FOR_EACH(TM_BASIC_CBOR_CAPABLE_STRUCT_EXTRACT_TYPE,_,content) \
-                    >, BOOST_PP_SEQ_SIZE(content) \
-                >::apply(s, start, { \
+                >; \
+                static bytedata_tuple_helper::CBORFieldLookup<TupleType, false> const lookup { std::array<std::string_view, BOOST_PP_SEQ_SIZE(content)> { \
                     BOOST_PP_SEQ_FOR_EACH(TM_BASIC_CBOR_CAPABLE_STRUCT_GET_FIELD_NAMES,_,content) \
-                }); \
+                } }; \
+                auto t = RunCBORDeserializerWithNameList<TupleType, BOOST_PP_SEQ_SIZE(content)>::apply(s, start, lookup); \
                 if (!t) {\
                     return std::nullopt; \
                 } \
@@ -640,12 +643,13 @@ namespace dev { namespace cd606 { namespace tm { namespace basic { namespace byt
                 > y { \
                     BOOST_PP_SEQ_FOR_EACH(TM_BASIC_CBOR_CAPABLE_STRUCT_GET_FIELD_PTRS,_,content) \
                 }; \
-                return RunCBORDeserializerWithNameList<std::tuple< \
+                using TupleType = std::tuple< \
                     BOOST_PP_SEQ_FOR_EACH(TM_BASIC_CBOR_CAPABLE_STRUCT_EXTRACT_TYPE_WITH_PTR,_,content) \
-                    >, BOOST_PP_SEQ_SIZE(content) \
-                >::applyInPlace(y, s, start, { \
+                >; \
+                static bytedata_tuple_helper::CBORFieldLookup<TupleType, true> const lookup { std::array<std::string_view, BOOST_PP_SEQ_SIZE(content)> { \
                     BOOST_PP_SEQ_FOR_EACH(TM_BASIC_CBOR_CAPABLE_STRUCT_GET_FIELD_NAMES,_,content) \
-                }); \
+                } }; \
+                return RunCBORDeserializerWithNameList<TupleType, BOOST_PP_SEQ_SIZE(content)>::applyInPlace(y, s, start, lookup); \
             } \
         }; \
         template <TM_BASIC_CBOR_CAPABLE_TEMPLATE_STRUCT_TEMPLATE_DEF_LIST(templateParams)> \

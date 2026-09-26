@@ -3378,18 +3378,19 @@ namespace dev { namespace cd606 { namespace tm { namespace basic { namespace nlo
                 } else {
                     if (s_fieldNameMappingFilled && mappingForThisOne == nullptr) {
                         std::string const &s = s_fieldNameMapping[FieldIndex];
-                        if (input[s].error() == simdjson::NO_SUCH_FIELD) {
+                        auto field = input[s];
+                        if (field.error() == simdjson::NO_SUCH_FIELD) {
                             if constexpr (IsJsonRequiredField<F>) {
                                 return false;
                             }
                             return read_impl_simd<FieldCount,FieldIndex+1>(input, data, mapping, mappingForThisOne, retSoFar);
-                        } else if (input[s].is_null()) {
+                        } else if (field.is_null()) {
                             if constexpr (IsJsonRequiredField<F>) {
                                 return false;
                             }
                             return read_impl_simd<FieldCount,FieldIndex+1>(input, data, mapping, mappingForThisOne, retSoFar);
                         } else {
-                            bool ret = JsonDecoder<F>::read_simd(input, s, StructFieldTypeInfo<T,FieldIndex>::access(data), mapping);
+                            bool ret = JsonDecoder<F>::read_simd(field.value(), std::nullopt, StructFieldTypeInfo<T,FieldIndex>::access(data), mapping);
                             return read_impl_simd<FieldCount,FieldIndex+1>(input, data, mapping, mappingForThisOne, (retSoFar && ret));
                         }
                     } else {
@@ -3400,18 +3401,19 @@ namespace dev { namespace cd606 { namespace tm { namespace basic { namespace nlo
                                 s = iter->second;
                             }
                         }
-                        if (input[s].error() == simdjson::NO_SUCH_FIELD) {
+                        auto field = input[s];
+                        if (field.error() == simdjson::NO_SUCH_FIELD) {
                             if constexpr (IsJsonRequiredField<F>) {
                                 return false;
                             }
                             return read_impl_simd<FieldCount,FieldIndex+1>(input, data, mapping, mappingForThisOne, retSoFar);
-                        } else if (input[s].is_null()) {
+                        } else if (field.is_null()) {
                             if constexpr (IsJsonRequiredField<F>) {
                                 return false;
                             }
                             return read_impl_simd<FieldCount,FieldIndex+1>(input, data, mapping, mappingForThisOne, retSoFar);
                         } else {
-                            bool ret = JsonDecoder<F>::read_simd(input, s, StructFieldTypeInfo<T,FieldIndex>::access(data), mapping);
+                            bool ret = JsonDecoder<F>::read_simd(field.value(), std::nullopt, StructFieldTypeInfo<T,FieldIndex>::access(data), mapping);
                             return read_impl_simd<FieldCount,FieldIndex+1>(input, data, mapping, mappingForThisOne, (retSoFar && ret));
                         }
                     }
