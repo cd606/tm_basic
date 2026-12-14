@@ -6,6 +6,8 @@ tm_basic_headers = [
     , 'ByteDataWithTopicRecordFile.hpp'
     , 'ByteDataWithTopicRecordFileImporterExporter.hpp'
     , 'CommonFlowUtils.hpp'
+    , 'RealTimeMPSCQueue.hpp'
+    , 'RealTimeSharedPoolExecutor.hpp'
     , 'ConstGenerator.hpp'
     , 'TrivialBoostLoggingComponent.hpp'
     , 'VoidStruct.hpp'
