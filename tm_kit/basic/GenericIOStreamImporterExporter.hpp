@@ -2,6 +2,8 @@
 #define TM_KIT_BASIC_GENERIC_IO_STREAM_IMPORTER_EXPORTER_HPP_
 
 #include <type_traits>
+#include <mutex>
+#include <condition_variable>
 #include <iostream>
 #include <chrono>
 #include <cstddef>
@@ -15,6 +17,7 @@
 #include <tm_kit/infra/TraceNodesComponent.hpp>
 #include <tm_kit/infra/BasicWithTimeApp.hpp>
 #include <tm_kit/basic/ByteDataWithTopicRecordFile.hpp>
+#include <tm_kit/basic/InterruptibleClockWait.hpp>
 #include <tm_kit/basic/ByteData.hpp>
 
 namespace dev { namespace cd606 { namespace tm { namespace basic {
@@ -185,7 +188,7 @@ namespace dev { namespace cd606 { namespace tm { namespace basic {
 
         template <class T, class Writer>
         static std::shared_ptr<typename infra::BasicWithTimeApp<Env>::template Exporter<T>>
-        createExporter(std::ostream &os, Writer &&writer, bool separateThread=false) {
+        createExporter(std::ostream &os, Writer &&writer, bool separateThread=false, bool flushImmediately=true) {
             return infra::BasicWithTimeApp<Env>::template trivialExporter<T>();
         }
     };
@@ -210,6 +213,8 @@ namespace dev { namespace cd606 { namespace tm { namespace basic {
                 Env *env_;
                 std::thread th_;
                 std::atomic<bool> running_;
+                std::mutex mutex_;
+                std::condition_variable cond_;
 
                 void run() {
                     GenericIOStreamImporterExporterHelper::template startQueue<infra::RealTimeApp<Env>,T,Reader,DataComparer>(
@@ -218,12 +223,15 @@ namespace dev { namespace cd606 { namespace tm { namespace basic {
                     while (running_) {
                         TM_INFRA_IMPORTER_TRACER(env_);
                         auto t = env_->now();
-                        while (true) {
+                        while (running_) {
                             auto ret = GenericIOStreamImporterExporterHelper::template stepQueue<infra::RealTimeApp<Env>,T,Reader,DataComparer>(
                                 env_, queue_, reader_
                             );
+                            if (!running_) {
+                                break;
+                            }
                             if (!ret) {
-                                running_ = false;
+                                requestStop();
                                 break;
                             }
 
@@ -236,7 +244,10 @@ namespace dev { namespace cd606 { namespace tm { namespace basic {
                             } else if (ret->timedData.timePoint == t) {
                                 this->publish(std::move(*ret));
                             } else {
-                                env_->sleepFor(ret->timedData.timePoint-t);
+                                clock_wait_detail::wait(env_, ret->timedData.timePoint-t, mutex_, cond_, running_);
+                                if (!running_) {
+                                    break;
+                                }
                                 this->publish(std::move(*ret));
                                 break;
                             }
@@ -256,21 +267,36 @@ namespace dev { namespace cd606 { namespace tm { namespace basic {
                     , env_(nullptr)
                     , th_()
                     , running_(false)
+                    , mutex_()
+                    , cond_()
                 {}
+                virtual ~LocalI() {
+                    requestStop();
+                    if (th_.joinable()) {
+                        if (th_.get_id() == std::this_thread::get_id()) {
+                            th_.detach();
+                        } else {
+                            th_.join();
+                        }
+                    }
+                }
                 virtual void start(Env *env) override final {
                     env_ = env;
                     running_ = true;
                     th_ = std::thread(&LocalI::run, this);
-                    th_.detach();
                 }
                 virtual void control(Env *env, std::string const &command, std::vector<std::string> const &params) override final {
                     if (command == "stop") {
-                        running_ = false;
-                        try {
-                            th_.join();
-                        } catch (...) {
-                        }
+                        requestStop();
                     }
+                }
+            private:
+                void requestStop() {
+                    {
+                        std::lock_guard<std::mutex> lock(mutex_);
+                        running_ = false;
+                    }
+                    cond_.notify_all();
                 }
             };
             return infra::RealTimeApp<Env>::template importer<T>(new LocalI(spec, std::move(reader), std::move(dataComparer)));
@@ -290,6 +316,8 @@ namespace dev { namespace cd606 { namespace tm { namespace basic {
                 Env *env_;
                 std::thread th_;
                 std::atomic<bool> running_;
+                std::mutex mutex_;
+                std::condition_variable cond_;
 
                 void run() {
                     reader_.start(env_, *stream_);
@@ -298,6 +326,9 @@ namespace dev { namespace cd606 { namespace tm { namespace basic {
                         while (data && running_) {
                             TM_INFRA_IMPORTER_TRACER(env_);
                             std::optional<std::tuple<typename infra::RealTimeApp<Env>::TimePoint,T>> newData = reader_.readOne(env_, *stream_);
+                            if (!running_) {
+                                break;
+                            }
                             auto t = env_->now();
                             auto dataT = std::get<0>(*data);
                             if (dataT < t) {
@@ -321,7 +352,10 @@ namespace dev { namespace cd606 { namespace tm { namespace basic {
                                     }
                                 });
                             } else {
-                                env_->sleepFor(dataT-t);
+                                clock_wait_detail::wait(env_, dataT-t, mutex_, cond_, running_);
+                                if (!running_) {
+                                    break;
+                                }
                                 this->publish(typename infra::RealTimeApp<Env>::template InnerData<T> {
                                     env_
                                     , {
@@ -345,21 +379,36 @@ namespace dev { namespace cd606 { namespace tm { namespace basic {
                     , env_(nullptr)
                     , th_()
                     , running_(false)
+                    , mutex_()
+                    , cond_()
                 {}
+                virtual ~LocalI() {
+                    requestStop();
+                    if (th_.joinable()) {
+                        if (th_.get_id() == std::this_thread::get_id()) {
+                            th_.detach();
+                        } else {
+                            th_.join();
+                        }
+                    }
+                }
                 virtual void start(Env *env) override final {
                     env_ = env;
                     running_ = true;
                     th_ = std::thread(&LocalI::run, this);
-                    th_.detach();
                 }
                 virtual void control(Env *env, std::string const &command, std::vector<std::string> const &params) override final {
                     if (command == "stop") {
-                        running_ = false;
-                        try {
-                            th_.join();
-                        } catch (...) {
-                        }
+                        requestStop();
                     }
+                }
+            private:
+                void requestStop() {
+                    {
+                        std::lock_guard<std::mutex> lock(mutex_);
+                        running_ = false;
+                    }
+                    cond_.notify_all();
                 }
             };
             return infra::RealTimeApp<Env>::template importer<T>(new LocalI(stream, std::move(reader)));
@@ -367,31 +416,36 @@ namespace dev { namespace cd606 { namespace tm { namespace basic {
 
         template <class T, class Writer>
         static std::shared_ptr<typename infra::RealTimeApp<Env>::template Exporter<T>>
-        createExporter(std::ostream &os, Writer &&writer, bool separateThread=false) {
+        createExporter(std::ostream &os, Writer &&writer, bool separateThread=false, bool flushImmediately=true) {
             class LocalENonThreaded final : public infra::RealTimeApp<Env>::template AbstractExporter<T> {
             private:
                 std::ostream *os_;
                 Writer writer_;
+                bool flushImmediately_;
             public:
-                LocalENonThreaded(std::ostream &os, Writer &&writer) : os_(&os), writer_(std::move(writer)) {}
+                LocalENonThreaded(std::ostream &os, Writer &&writer, bool flushImmediately) : os_(&os), writer_(std::move(writer)), flushImmediately_(flushImmediately) {}
                 virtual void start(Env *env) override final {
                     writer_.start(env, *os_);
                 }
                 virtual void handle(typename infra::RealTimeApp<Env>::template InnerData<T> &&d) override final {
                     TM_INFRA_EXPORTER_TRACER(d.environment);
+                    bool isFinal = d.timedData.finalFlag;
                     writer_.writeOne(d.environment, *os_, std::move(d.timedData));
-                    os_->flush();
+                    if (flushImmediately_ || isFinal) {
+                        os_->flush();
+                    }
                 }
             };
             class LocalEThreaded final : public infra::RealTimeApp<Env>::template AbstractExporter<T>, public infra::RealTimeAppComponents<Env>::template ThreadedHandler<T,LocalEThreaded> {
             private:
                 std::ostream *os_;
                 Writer writer_;
+                bool flushImmediately_;
             public:
             #ifdef _MSC_VER
-                LocalEThreaded(std::ostream &os, Writer &&writer) : os_(&os), writer_(std::move(writer)) {
+                LocalEThreaded(std::ostream &os, Writer &&writer, bool flushImmediately) : os_(&os), writer_(std::move(writer)), flushImmediately_(flushImmediately) {
             #else
-                LocalEThreaded(std::ostream &os, Writer &&writer) : infra::RealTimeAppComponents<Env>::template ThreadedHandler<T, LocalEThreaded>(), os_(&os), writer_(std::move(writer)) {
+                LocalEThreaded(std::ostream &os, Writer &&writer, bool flushImmediately) : infra::RealTimeAppComponents<Env>::template ThreadedHandler<T, LocalEThreaded>(), os_(&os), writer_(std::move(writer)), flushImmediately_(flushImmediately) {
             #endif
                     this->startThread();
                 }
@@ -401,16 +455,19 @@ namespace dev { namespace cd606 { namespace tm { namespace basic {
             public:
                 void actuallyHandle(typename infra::RealTimeApp<Env>::template InnerData<T> &&d) {
                     TM_INFRA_EXPORTER_TRACER(d.environment);
+                    bool isFinal = d.timedData.finalFlag;
                     writer_.writeOne(d.environment, *os_, std::move(d.timedData));
-                    os_->flush();
+                    if (flushImmediately_ || isFinal) {
+                        os_->flush();
+                    }
                 }
                 void idleWork() {}
                 void waitForStart() {}
             };
             if (separateThread) {
-                return infra::RealTimeApp<Env>::template exporter(new LocalEThreaded(os, std::move(writer)));
+                return infra::RealTimeApp<Env>::template exporter(new LocalEThreaded(os, std::move(writer), flushImmediately));
             } else {
-                return infra::RealTimeApp<Env>::template exporter(new LocalENonThreaded(os, std::move(writer)));
+                return infra::RealTimeApp<Env>::template exporter(new LocalENonThreaded(os, std::move(writer), flushImmediately));
             }
         }
     };
@@ -514,23 +571,27 @@ namespace dev { namespace cd606 { namespace tm { namespace basic {
 
         template <class T, class Writer>
         static std::shared_ptr<typename infra::SinglePassIterationApp<Env>::template Exporter<T>>
-        createExporter(std::ostream &os, Writer &&writer, bool separateThread=false) {
+        createExporter(std::ostream &os, Writer &&writer, bool separateThread=false, bool flushImmediately=true) {
             class LocalE final : public infra::SinglePassIterationApp<Env>::template AbstractExporter<T> {
             private:
                 std::ostream *os_;
                 Writer writer_;
+                bool flushImmediately_;
             public:
-                LocalE(std::ostream &os, Writer &&writer) : os_(&os), writer_(std::move(writer)) {}
+                LocalE(std::ostream &os, Writer &&writer, bool flushImmediately) : os_(&os), writer_(std::move(writer)), flushImmediately_(flushImmediately) {}
                 virtual void start(Env *env) override final {
                     writer_.start(env, *os_);
                 }
                 virtual void handle(typename infra::SinglePassIterationApp<Env>::template InnerData<T> &&d) override final {
                     TM_INFRA_EXPORTER_TRACER(d.environment);
+                    bool isFinal = d.timedData.finalFlag;
                     writer_.writeOne(d.environment, *os_, std::move(d.timedData));
-                    os_->flush();
+                    if (flushImmediately_ || isFinal) {
+                        os_->flush();
+                    }
                 }
             };
-            return infra::SinglePassIterationApp<Env>::template exporter(new LocalE(os, std::move(writer)));
+            return infra::SinglePassIterationApp<Env>::template exporter(new LocalE(os, std::move(writer), flushImmediately));
         }
     };
 
@@ -637,23 +698,27 @@ namespace dev { namespace cd606 { namespace tm { namespace basic {
 
         template <class T, class Writer>
         static std::shared_ptr<typename infra::TopDownSinglePassIterationApp<Env>::template Exporter<T>>
-        createExporter(std::ostream &os, Writer &&writer, bool separateThread=false) {
+        createExporter(std::ostream &os, Writer &&writer, bool separateThread=false, bool flushImmediately=true) {
             class LocalE final : public infra::TopDownSinglePassIterationApp<Env>::template AbstractExporter<T> {
             private:
                 std::ostream *os_;
                 Writer writer_;
+                bool flushImmediately_;
             public:
-                LocalE(std::ostream &os, Writer &&writer) : os_(&os), writer_(std::move(writer)) {}
+                LocalE(std::ostream &os, Writer &&writer, bool flushImmediately) : os_(&os), writer_(std::move(writer)), flushImmediately_(flushImmediately) {}
                 virtual void start(Env *env) override final {
                     writer_.start(env, *os_);
                 }
                 virtual void handle(typename infra::TopDownSinglePassIterationApp<Env>::template InnerData<T> &&d) override final {
                     TM_INFRA_EXPORTER_TRACER(d.environment);
+                    bool isFinal = d.timedData.finalFlag;
                     writer_.writeOne(d.environment, *os_, std::move(d.timedData));
-                    os_->flush();
+                    if (flushImmediately_ || isFinal) {
+                        os_->flush();
+                    }
                 }
             };
-            return infra::TopDownSinglePassIterationApp<Env>::template exporter(new LocalE(os, std::move(writer)));
+            return infra::TopDownSinglePassIterationApp<Env>::template exporter(new LocalE(os, std::move(writer), flushImmediately));
         }
     };
 

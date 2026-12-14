@@ -2,12 +2,15 @@
 #define TM_KIT_BASIC_BYTE_DATA_WITH_TOPIC_RECORD_FILE_IMPORTER_EXPORTER_HPP_
 
 #include <type_traits>
+#include <mutex>
+#include <condition_variable>
 #include <tm_kit/infra/RealTimeApp.hpp>
 #include <tm_kit/infra/SinglePassIterationApp.hpp>
 #include <tm_kit/infra/TopDownSinglePassIterationApp.hpp>
 #include <tm_kit/infra/TraceNodesComponent.hpp>
 #include <tm_kit/infra/BasicWithTimeApp.hpp>
 #include <tm_kit/basic/ByteDataWithTopicRecordFile.hpp>
+#include <tm_kit/basic/InterruptibleClockWait.hpp>
 
 namespace dev { namespace cd606 { namespace tm { namespace basic {
 
@@ -30,21 +33,26 @@ namespace dev { namespace cd606 { namespace tm { namespace basic {
                 bool overrideDate_;
                 std::optional<std::chrono::system_clock::time_point> virtualToday_;
                 std::atomic<bool> running_;
+                std::mutex mutex_;
+                std::condition_variable cond_;
 
                 void run() {
                     reader_.startReadingByteDataWithTopicRecordFile(*is_);
                     while (running_) {
                         TM_INFRA_IMPORTER_TRACER(env_);
                         auto t = env_->now();
-                        while (true) {
+                        while (running_) {
                             auto d = reader_.readByteDataWithTopicRecord(*is_);
+                            if (!running_) {
+                                break;
+                            }
                             if (!d) {
                                 if constexpr (PublishFinalEmptyMessage) {
                                     this->publish(typename infra::RealTimeApp<Env>::template InnerData<ByteDataWithTopic> {
                                         env_, {env_->now(), ByteDataWithTopic {std::string{}, std::string{}}, true}
                                     });
                                 }
-                                running_ = false;
+                                requestStop();
                                 break;
                             }
                             
@@ -82,7 +90,10 @@ namespace dev { namespace cd606 { namespace tm { namespace basic {
                                     env_, *d
                                 });
                             } else {
-                                env_->sleepFor(d->timePoint-t);
+                                clock_wait_detail::wait(env_, d->timePoint-t, mutex_, cond_, running_);
+                                if (!running_) {
+                                    break;
+                                }
                                 this->publish(typename infra::RealTimeApp<Env>::template InnerData<ByteDataWithTopic> {
                                     env_, *d
                                 });
@@ -92,21 +103,34 @@ namespace dev { namespace cd606 { namespace tm { namespace basic {
                     }
                 }
             public:
-                LocalI(std::istream &is, std::vector<std::byte> const &fileMagic, std::vector<std::byte> const &recordMagic, bool overrideDate) : is_(&is), reader_(fileMagic, recordMagic), env_(nullptr), th_(), overrideDate_(overrideDate), virtualToday_(std::nullopt), running_(false) {}
+                LocalI(std::istream &is, std::vector<std::byte> const &fileMagic, std::vector<std::byte> const &recordMagic, bool overrideDate) : is_(&is), reader_(fileMagic, recordMagic), env_(nullptr), th_(), overrideDate_(overrideDate), virtualToday_(std::nullopt), running_(false), mutex_(), cond_() {}
+                virtual ~LocalI() {
+                    requestStop();
+                    if (th_.joinable()) {
+                        if (th_.get_id() == std::this_thread::get_id()) {
+                            th_.detach();
+                        } else {
+                            th_.join();
+                        }
+                    }
+                }
                 virtual void start(Env *env) override final {
                     env_ = env;
                     running_ = true;
                     th_ = std::thread(&LocalI::run, this);
-                    th_.detach();
                 }
                 virtual void control(Env *env, std::string const &command, std::vector<std::string> const &params) override final {
                     if (command == "stop") {
-                        running_ = false;
-                        try {
-                            th_.join();
-                        } catch (...) {
-                        }
+                        requestStop();
                     }
+                }
+            private:
+                void requestStop() {
+                    {
+                        std::lock_guard<std::mutex> lock(mutex_);
+                        running_ = false;
+                    }
+                    cond_.notify_all();
                 }
             };
             return infra::RealTimeApp<Env>::template importer(new LocalI(is, fileMagic, recordMagic, overrideDate));

@@ -333,14 +333,10 @@ namespace transaction { namespace v2 {
             if constexpr (M::PossiblyMultiThreaded) {
                 while (threadData_.running_) {
                     std::unique_lock<std::mutex> lock(threadData_.transactionQueueMutex_);
-                    threadData_.transactionQueueCond_.wait_for(lock, std::chrono::milliseconds(1));
+                    threadData_.transactionQueueCond_.wait(lock, [this]{ return !threadData_.running_ || !threadData_.transactionQueues_[threadData_.transactionQueueIncomingIndex_].empty(); });
                     if (!threadData_.running_) {
                         lock.unlock();
                         break;
-                    }
-                    if (threadData_.transactionQueues_[threadData_.transactionQueueIncomingIndex_].empty()) {
-                        lock.unlock();
-                        continue;
                     }
                     int processingIndex = threadData_.transactionQueueIncomingIndex_;
                     threadData_.transactionQueueIncomingIndex_ = 1-threadData_.transactionQueueIncomingIndex_;
@@ -388,9 +384,17 @@ namespace transaction { namespace v2 {
         }
         ~TransactionProcessor() {
             if constexpr (M::PossiblyMultiThreaded) {
-                if (threadData_.running_) {
+                {
+                    std::lock_guard<std::mutex> lock(threadData_.transactionQueueMutex_);
                     threadData_.running_ = false;
-                    threadData_.transactionThread_.join();
+                }
+                threadData_.transactionQueueCond_.notify_one();
+                if (threadData_.transactionThread_.joinable()) {
+                    if (threadData_.transactionThread_.get_id() == std::this_thread::get_id()) {
+                        threadData_.transactionThread_.detach();
+                    } else {
+                        threadData_.transactionThread_.join();
+                    }
                 }
             }
         }
@@ -401,7 +405,6 @@ namespace transaction { namespace v2 {
             if constexpr (M::PossiblyMultiThreaded) {
                 threadData_.running_ = true;
                 threadData_.transactionThread_ = std::thread(&TransactionProcessor::runTransactionThread, this);
-                threadData_.transactionThread_.detach();
             }
         }
         void handle(typename M::template InnerData<

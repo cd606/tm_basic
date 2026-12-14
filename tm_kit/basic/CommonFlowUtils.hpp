@@ -5,6 +5,7 @@
 #include <optional>
 #include <deque>
 #include <type_traits>
+#include <typeinfo>
 
 #include <tm_kit/infra/KleisliUtils.hpp>
 #include <tm_kit/infra/BasicWithTimeApp.hpp>
@@ -20,6 +21,7 @@
 #include <tm_kit/basic/CounterComponent.hpp>
 #include <tm_kit/basic/ByteData.hpp>
 #include <tm_kit/basic/PrintHelper.hpp>
+#include <tm_kit/basic/InterruptibleClockWait.hpp>
 
 namespace dev { namespace cd606 { namespace tm { namespace basic {
 
@@ -193,41 +195,42 @@ namespace dev { namespace cd606 { namespace tm { namespace basic {
                     typename infra::RealTimeAppComponents<TheEnvironment>::template TimeChecker<false, T> timeChecker_;
                     std::mutex mutex_;
                     std::condition_variable cond_;
+                    infra::ThreadCpuBinding<TheEnvironment> cpuBinding_;
+                    std::optional<std::thread::native_handle_type> handle_;
                     std::thread th_;
                     std::atomic<bool> running_;
-                    std::list<typename M::template InnerData<T>> incoming_, processing_;  
+                    std::deque<typename M::template InnerData<T>> incoming_, processing_;
 
                     void stopThread() {
-                        running_ = false;
+                        {
+                            std::lock_guard<std::mutex> lock(mutex_);
+                            running_ = false;
+                        }
+                        cond_.notify_one();
                     }
                     void runThread() {
                         while (running_) {
                             {
                                 std::unique_lock<std::mutex> lock(mutex_);
-                                cond_.wait_for(lock, std::chrono::milliseconds(1));
+                                cond_.wait(lock, [this]{ return !running_ || !incoming_.empty(); });
                                 if (!running_) {
                                     lock.unlock();
                                     return;
                                 }
-                                if (incoming_.empty()) {
-                                    lock.unlock();
-                                    continue;
-                                }
-                                processing_.splice(processing_.end(), incoming_);
+                                processing_.swap(incoming_);
                                 lock.unlock();
                             }
                             std::vector<T> output;
                             TheEnvironment *env = nullptr;
                             bool isFinal = false;
-                            while (!processing_.empty()) {
-                                auto &data = processing_.front();
+                            for (auto &data : processing_) {
                                 if (timeChecker_(data)) {
                                     env = data.environment;
                                     isFinal = (isFinal || data.timedData.finalFlag);
                                     output.push_back(std::move(data.timedData.value));
                                 }
-                                processing_.pop_front();
                             }
+                            processing_.clear();
                             if constexpr (std::is_same_v<Buncher, void>) {
                                 if (!output.empty()) {
                                     this->publish(typename M::template InnerData<std::vector<T>> {
@@ -257,21 +260,32 @@ namespace dev { namespace cd606 { namespace tm { namespace basic {
                     }
                     void putData(typename M::template InnerData<T> &&data) {
                         if (running_) {
+                            bool wasEmpty;
                             {
                                 std::lock_guard<std::mutex> _(mutex_);
+                                wasEmpty = incoming_.empty();
                                 incoming_.push_back(std::move(data));
                             }
-                            cond_.notify_one();
-                        }                    
+                            if (wasEmpty) {
+                                cond_.notify_one();
+                            }
+                        }
                     }
                 public:
-                    BunchAction(B &&buncher) : buncher_(std::move(buncher)), timeChecker_(), mutex_(), cond_(), th_(), running_(false), incoming_(), processing_() {
+                    BunchAction(B &&buncher) : buncher_(std::move(buncher)), timeChecker_(), mutex_(), cond_(), cpuBinding_(), handle_(), th_(), running_(false), incoming_(), processing_() {
                         running_ = true;
                         th_ = std::thread(&BunchAction::runThread, this);
-                        th_.detach();
+                        handle_ = th_.native_handle(); // cached while the thread is joinable
                     }
                     virtual ~BunchAction() {
                         stopThread();
+                        if (th_.joinable()) {
+                            if (th_.get_id() == std::this_thread::get_id()) {
+                                th_.detach();
+                            } else {
+                                th_.join();
+                            }
+                        }
                     }
                     virtual bool isThreaded() const override final {
                         return true;
@@ -283,7 +297,10 @@ namespace dev { namespace cd606 { namespace tm { namespace basic {
                         putData(std::move(data));   
                     }
                     virtual std::optional<std::thread::native_handle_type> threadHandle() override final {
-                        return th_.native_handle();
+                        return handle_;
+                    }
+                    virtual bool configureThread(infra::ThreadedNodeOptions const &o) override final {
+                        return cpuBinding_.configure(o, handle_, typeid(*this).name());
                     }
                     virtual void setIdleWorker(std::function<void(void *)> worker) override final {
                     }
@@ -1552,7 +1569,7 @@ namespace dev { namespace cd606 { namespace tm { namespace basic {
             decltype(typename M::TimePoint {}-typename M::TimePoint {}) duration
         ) {
             if constexpr (std::is_same_v<M, infra::RealTimeApp<TheEnvironment>>) {
-                class Delayer : public M::template AbstractAction<T,T> {
+                class Delayer : public infra::IRealTimeAppPossiblyThreadedNode, public M::template AbstractAction<T,T> {
                 private:
                     using DurationType = decltype(typename M::TimePoint {}-typename M::TimePoint {});
                     DurationType duration_;
@@ -1560,6 +1577,9 @@ namespace dev { namespace cd606 { namespace tm { namespace basic {
                     std::deque<typename M::template InnerData<T>> data_;
                     std::deque<typename M::template InnerData<T>> toSend_;
                     std::mutex mutex_;
+                    std::condition_variable cond_;
+                    infra::ThreadCpuBinding<TheEnvironment> cpuBinding_;
+                    std::optional<std::thread::native_handle_type> handle_;
                     std::thread th_;
                     std::atomic<bool> running_;
                     typename M::EnvironmentType *env_;
@@ -1592,36 +1612,43 @@ namespace dev { namespace cd606 { namespace tm { namespace basic {
                                     }
                                 }
                             }
-                            while (!toSend_.empty()) {
+                            while (running_ && !toSend_.empty()) {
                                 this->publish(std::move(toSend_.front()));
                                 toSend_.pop_front();
                             }
+                            if (!running_) {
+                                return;
+                            }
                             if (!env) {
-                                std::this_thread::sleep_for(std::chrono::microseconds(100));
+                                std::unique_lock<std::mutex> lock(mutex_);
+                                cond_.wait_for(lock, std::chrono::microseconds(100), [this] { return !running_; });
                             } else {
                                 auto n = env->now();
-                                if (nextTp && *nextTp > n) {
-                                    env->sleepFor(*nextTp-n);
-                                } else {
-                                    env->sleepFor(duration_);
-                                }
+                                auto delay = (nextTp && *nextTp > n) ? *nextTp-n : duration_;
+                                clock_wait_detail::wait(env, delay, mutex_, cond_, running_);
                             }
                         }
                     }
                 public:
-                    Delayer(DurationType duration) : duration_(duration), data_(), toSend_(), mutex_(), th_(), running_(true), env_(nullptr) {
+                    Delayer(DurationType duration) : duration_(duration), data_(), toSend_(), mutex_(), cpuBinding_(), handle_(), th_(), running_(true), env_(nullptr) {
                         th_ = std::thread([this]() {
                             run();
                         });
-                        th_.detach();
+                        handle_ = th_.native_handle(); // cached while the thread is joinable
                     }
                     virtual ~Delayer() {
-                        running_ = false;
-                        try {
-                            if (th_.joinable()) {
+                        {
+                            std::lock_guard<std::mutex> lock(mutex_);
+                            running_ = false;
+                        }
+                        cond_.notify_one();
+                        if (th_.joinable()) {
+                            if (th_.get_id() == std::this_thread::get_id()) {
+                                th_.detach();
+                            } else {
                                 th_.join();
                             }
-                        } catch (std::exception const &) {}
+                        }
                     }
                     virtual bool isThreaded() const override final {
                         return true;
@@ -1635,6 +1662,12 @@ namespace dev { namespace cd606 { namespace tm { namespace basic {
                         std::lock_guard<std::mutex> _(mutex_);
                         env_ = data.environment;
                         data_.push_back(std::move(data));
+                    }
+                    virtual std::optional<std::thread::native_handle_type> threadHandle() override final {
+                        return handle_;
+                    }
+                    virtual bool configureThread(infra::ThreadedNodeOptions const &o) override final {
+                        return cpuBinding_.configure(o, handle_, typeid(*this).name());
                     }
                 };
                 return M::template fromAbstractAction<T,T>(new Delayer(duration));
@@ -2276,6 +2309,8 @@ namespace dev { namespace cd606 { namespace tm { namespace basic {
                     State state_;
                     typename infra::RealTimeAppComponents<TheEnvironment>::template TimeChecker<true, Input> timeChecker_;
                     TheEnvironment *env_;
+                    infra::ThreadCpuBinding<TheEnvironment> cpuBinding_;
+                    std::optional<std::thread::native_handle_type> handle_;
                     std::thread thread_;
                     std::mutex mutex_;
                     std::condition_variable cond_;
@@ -2405,22 +2440,25 @@ namespace dev { namespace cd606 { namespace tm { namespace basic {
                         , state_(std::move(state))
                         , timeChecker_()
                         , env_(nullptr)
+                        , cpuBinding_()
+                        , handle_()
                         , thread_()
                         , mutex_()
                         , cond_()
                         , running_(true)
                     {
                         thread_ = std::thread(&LocalAction::run, this);
-                        thread_.detach();
+                        handle_ = thread_.native_handle(); // cached while the thread is joinable
                     }
                     ~LocalAction() {
                         running_ = false;
                         cond_.notify_one();
-                        try {
-                            if (thread_.joinable()) {
+                        if (thread_.joinable()) {
+                            if (thread_.get_id() == std::this_thread::get_id()) {
+                                thread_.detach();
+                            } else {
                                 thread_.join();
                             }
-                        } catch (std::exception const &) {
                         }
                     }
                     virtual void handle(typename M::template InnerData<Input> &&data) override final {
@@ -2432,7 +2470,10 @@ namespace dev { namespace cd606 { namespace tm { namespace basic {
                         }
                     }
                     virtual std::optional<std::thread::native_handle_type> threadHandle() override final {
-                        return thread_.native_handle();
+                        return handle_;
+                    }
+                    virtual bool configureThread(infra::ThreadedNodeOptions const &o) override final {
+                        return cpuBinding_.configure(o, handle_, typeid(*this).name());
                     }
                     virtual bool isThreaded() const override final {
                         return true;
